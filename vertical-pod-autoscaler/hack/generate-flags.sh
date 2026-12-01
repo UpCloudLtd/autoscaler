@@ -21,7 +21,7 @@ set -o pipefail
 SCRIPT_ROOT=$(realpath $(dirname "${BASH_SOURCE[0]}"))/..
 TARGET_FILE="${SCRIPT_ROOT}/docs/flags.md"
 COMPONENTS=("admission-controller" "recommender" "updater")
-DEFAULT_TAG="1.8.0"
+DEFAULT_TAG="1.8.1"
 
 # Function to extract flags from a binary
 extract_flags() {
@@ -93,6 +93,10 @@ extract_flags() {
         # Extract the flag name, dropping any shorthand (e.g. "-v, --v Level")
         sub(/^-[a-zA-Z0-9], /, "", names)
         sub(/^--*/, "", names)
+
+        # pflag >= 1.1.0 renders natively registered bool flags as
+        # "--name[=true|false]"; drop the suffix so the name stays plain
+        sub(/\[=true\|false\]/, "", names)
 
         # Whatever follows the flag name is its type (omitted for boolean flags)
         if (match(names, /[[:space:]]/)) {

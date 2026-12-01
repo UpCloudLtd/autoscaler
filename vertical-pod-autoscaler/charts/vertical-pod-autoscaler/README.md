@@ -4,9 +4,9 @@ WARNING: This chart is currently under development and is not ready for producti
 
 Automatically adjust resources for your workloads
 
-![Version: 0.13.0](https://img.shields.io/badge/Version-0.13.0-informational?style=flat-square)
+![Version: 0.17.0](https://img.shields.io/badge/Version-0.17.0-informational?style=flat-square)
 ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
-![AppVersion: 1.8.0](https://img.shields.io/badge/AppVersion-1.8.0-informational?style=flat-square)
+![AppVersion: 1.8.1](https://img.shields.io/badge/AppVersion-1.8.1-informational?style=flat-square)
 
 ## Introduction
 The Vertical Pod Autoscaler (VPA) automatically adjusts the CPU and memory resource requests of pods to match their actual resource utilization.
@@ -110,6 +110,93 @@ kubectl label crd verticalpodautoscalers.autoscaling.k8s.io app.kubernetes.io/ma
 kubectl annotate crd verticalpodautoscalers.autoscaling.k8s.io meta.helm.sh/release-name=<release-name> meta.helm.sh/release-namespace=<namespace> --overwrite
 ```
 
+## Extra Objects
+
+`extraObjects` deploys additional Kubernetes manifests alongside the release, for example a `PodMonitor`, a `NetworkPolicy` or a `ConfigMap`. This avoids a separate chart or a manual `kubectl apply`, and the chart does not need to know about (or depend on the CRDs of) those resource types.
+
+Each item in the list is either a YAML map or a multi-line string. Both forms are evaluated as templates, so `.Release`, `.Values`, `.Chart` and the named templates of this chart are available. Objects without `metadata.namespace` are created in the release namespace.
+
+Map form:
+
+```yaml
+extraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: "{{ .Release.Name }}-example"
+    data:
+      key: value
+```
+
+String form, which you need when using pipelines such as `nindent`. This example scrapes the Recommender's metrics with the Prometheus Operator (requires its CRDs):
+
+```yaml
+extraObjects:
+  - |
+    apiVersion: monitoring.coreos.com/v1
+    kind: PodMonitor
+    metadata:
+      name: {{ include "vertical-pod-autoscaler.recommender.fullname" . }}
+      labels:
+        {{- include "vertical-pod-autoscaler.recommender.labels" . | nindent 4 }}
+    spec:
+      selector:
+        matchLabels:
+          {{- include "vertical-pod-autoscaler.recommender.selectorLabels" . | nindent 6 }}
+      podMetricsEndpoints:
+        - port: prometheus
+```
+
+Because items are evaluated as templates, a literal `{{ ... }}` in a manifest (for example in a `PrometheusRule` annotation) must be escaped:
+
+```yaml
+summary: "{{`{{ $labels.pod }}`}} is restarting"
+```
+
+## Feature Gates
+
+VPA [feature gates](https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/docs/features.md) are set once at the top level and passed to every component as a single `--feature-gates` argument:
+
+```yaml
+featureGates:
+  InPlace: true
+  CPUStartupBoost: true
+```
+
+If a component's `extraArgs` already contains a `--feature-gates` argument, the chart does not add its own for that component, so you can override the gates of a single component:
+
+```yaml
+featureGates:
+  InPlace: true
+recommender:
+  extraArgs:
+    - --feature-gates=InPlace=true,CPUStartupBoost=true
+```
+
+## Probes
+
+Each component (`admissionController`, `recommender`, `updater`) has `livenessProbe`, `readinessProbe` and `startupProbe` values. The liveness and readiness defaults call `/health-check` on the `prometheus` port. You can override single fields, for example:
+
+```yaml
+recommender:
+  livenessProbe:
+    initialDelaySeconds: 30
+```
+
+The startup probe is off by default. Enable it for a component that needs more time to start, for example a Recommender with a large cluster to load:
+
+```yaml
+recommender:
+  startupProbe:
+    httpGet:
+      path: /health-check
+      port: prometheus
+    periodSeconds: 10
+    failureThreshold: 30
+```
+
+Set a probe to `null` to remove it. Helm merges your values into the defaults, so to switch a probe to a different handler (for example `tcpSocket`), also set `httpGet: null`.
+
 ## Migration Guides
 
 ### Migrating from vpa-up.sh script
@@ -131,6 +218,11 @@ helm upgrade <release-name> <chart> \
   --set admissionController.registerWebhook=false \
   --set admissionController.certGen.enabled=true
 ```
+
+## Testing
+
+This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unittest) test suites under `tests/` that validate template rendering logic (e.g. recommender leader-election defaults). See [TESTING.md](./TESTING.md) for setup instructions, how to run the tests, and how to add new ones.
+
 ## Values
 
 | Key | Type | Default | Description |
@@ -173,6 +265,7 @@ helm upgrade <release-name> <chart> \
 | admissionController.image.pullPolicy | string | `"IfNotPresent"` |  |
 | admissionController.image.repository | string | `"registry.k8s.io/autoscaling/vpa-admission-controller"` |  |
 | admissionController.image.tag | string | `nil` |  |
+| admissionController.livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"initialDelaySeconds":5,"periodSeconds":10}` | Liveness probe for the Admission Controller container. Set to `null` to remove it. |
 | admissionController.logLevel | int | `4` | Log verbosity for the Admission Controller (klog -v). |
 | admissionController.mutatingWebhookConfiguration.annotations | object | `{}` | Additional annotations for the MutatingWebhookConfiguration |
 | admissionController.mutatingWebhookConfiguration.failurePolicy | string | `"Ignore"` | The failurePolicy for the mutating webhook. Allowed values are: Ignore, Fail |
@@ -184,8 +277,10 @@ helm upgrade <release-name> <chart> \
 | admissionController.podDisruptionBudget.enabled | bool | `true` |  |
 | admissionController.podDisruptionBudget.maxUnavailable | int or string | `nil` | Maximum number/percentage of pods that can be unavailable after the eviction. IMPORTANT: You can specify either 'minAvailable' or 'maxUnavailable', but not both. |
 | admissionController.podDisruptionBudget.minAvailable | int or string | `1` | Minimum number/percentage of pods that must be available after the eviction. IMPORTANT: You can specify either 'minAvailable' or 'maxUnavailable', but not both. |
+| admissionController.podDisruptionBudget.unhealthyPodEvictionPolicy | string | `"AlwaysAllow"` | Policy used to evict unhealthy pods, either 'IfHealthyBudget' or 'AlwaysAllow'. |
 | admissionController.podLabels | object | `{}` |  |
 | admissionController.priorityClassName | string | `nil` |  |
+| admissionController.readinessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"periodSeconds":10}` | Readiness probe for the Admission Controller container. Set to `null` to remove it. |
 | admissionController.registerWebhook | bool | `false` | Whether to register webhook via the application itself or via Helm. Set to false when using Helm-managed webhook. Security issue: granting delete on mutatingwebhookconfigurations is a potential security risk as it allows the admission controller to remove any webhook configurations. |
 | admissionController.replicas | int | `2` |  |
 | admissionController.resources | object | `{}` |  |
@@ -198,6 +293,8 @@ helm upgrade <release-name> <chart> \
 | admissionController.serviceAccount.annotations | object | `{}` |  |
 | admissionController.serviceAccount.create | bool | `true` |  |
 | admissionController.serviceAccount.labels | object | `{}` |  |
+| admissionController.startupProbe | object | `{}` | Startup probe for the Admission Controller container. Disabled by default. Liveness and readiness probes do not run until the startup probe succeeds. |
+| admissionController.strategy | object | `{}` |  |
 | admissionController.tls.caCert | string | `""` |  |
 | admissionController.tls.cert | string | `""` |  |
 | admissionController.tls.create | bool | `false` |  |
@@ -218,14 +315,19 @@ helm upgrade <release-name> <chart> \
 | admissionController.volumes[0].secret.items[2].path | string | `"serverKey.pem"` |  |
 | admissionController.volumes[0].secret.secretName | string | `"vpa-tls-certs"` |  |
 | commonLabels | object | `{}` |  |
-| containerSecurityContext | object | `{}` |  |
+| containerSecurityContext.allowPrivilegeEscalation | bool | `false` |  |
+| containerSecurityContext.capabilities.drop[0] | string | `"ALL"` |  |
+| containerSecurityContext.readOnlyRootFilesystem | bool | `true` |  |
 | crds.enabled | bool | `true` | Whether to install and manage the VPA CRDs. Disable if you manage CRDs separately. |
 | crds.keep | bool | `true` | Whether to add the helm.sh/resource-policy: keep annotation to the CRDs, so they are not removed by `helm uninstall`. |
+| extraObjects | list | `[]` | Extra Kubernetes objects to deploy with the release, such as PodMonitors, NetworkPolicies or ConfigMaps. Each item is either a YAML map or a multi-line string, and is evaluated as a template. See the README for examples. |
+| featureGates | object | `{}` | Feature gates to set on all components, as a map of gate name to boolean. Rendered as a single `--feature-gates=Name=true,Other=false` argument. Skipped for a component whose `extraArgs` already contains a `--feature-gates` argument, so per-component overrides via `extraArgs` keep working. See https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/docs/features.md for the available gates. |
 | fullnameOverride | string | `nil` |  |
 | imagePullSecrets | list | `[]` |  |
 | nameOverride | string | `nil` |  |
 | podSecurityContext.runAsNonRoot | bool | `true` |  |
 | podSecurityContext.runAsUser | int | `65534` |  |
+| podSecurityContext.seccompProfile.type | string | `"RuntimeDefault"` |  |
 | rbac.create | bool | `true` |  |
 | rbac.extraRules | list | `[]` |  |
 | recommender.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].podAffinityTerm.labelSelector.matchExpressions[0].key | string | `"app.kubernetes.io/component"` |  |
@@ -246,20 +348,25 @@ helm upgrade <release-name> <chart> \
 | recommender.leaderElection.resourceName | string | `"vpa-recommender-lease"` |  |
 | recommender.leaderElection.resourceNamespace | string | `""` |  |
 | recommender.leaderElection.retryPeriod | string | `"2s"` |  |
+| recommender.livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"initialDelaySeconds":5,"periodSeconds":10}` | Liveness probe for the Recommender container. Set to `null` to remove it. |
 | recommender.logLevel | int | `4` | Log verbosity for the Recommender (klog -v). |
 | recommender.nodeSelector | object | `{}` |  |
 | recommender.podAnnotations | object | `{}` |  |
 | recommender.podDisruptionBudget.enabled | bool | `true` |  |
 | recommender.podDisruptionBudget.maxUnavailable | int or string | `nil` | Maximum number/percentage of pods that can be unavailable after the eviction. IMPORTANT: You can specify either 'minAvailable' or 'maxUnavailable', but not both. |
 | recommender.podDisruptionBudget.minAvailable | int or string | `1` | Minimum number/percentage of pods that must be available after the eviction. IMPORTANT: You can specify either 'minAvailable' or 'maxUnavailable', but not both. |
+| recommender.podDisruptionBudget.unhealthyPodEvictionPolicy | string | `"AlwaysAllow"` | Policy used to evict unhealthy pods, either 'IfHealthyBudget' or 'AlwaysAllow'. |
 | recommender.podLabels | object | `{}` |  |
 | recommender.priorityClassName | string | `nil` |  |
+| recommender.readinessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"periodSeconds":10}` | Readiness probe for the Recommender container. Set to `null` to remove it. |
 | recommender.replicas | int | `2` |  |
 | recommender.resources | object | `{}` |  |
 | recommender.revisionHistoryLimit | int | `10` |  |
 | recommender.serviceAccount.annotations | object | `{}` |  |
 | recommender.serviceAccount.create | bool | `true` |  |
 | recommender.serviceAccount.labels | object | `{}` |  |
+| recommender.startupProbe | object | `{}` | Startup probe for the Recommender container. Disabled by default. Liveness and readiness probes do not run until the startup probe succeeds. |
+| recommender.strategy | object | `{}` |  |
 | recommender.tolerations | list | `[]` |  |
 | recommender.topologySpreadConstraints | list | `[]` | Topology spread constraints for scheduling the Recommender, used to spread replicas across failure domains such as zones. |
 | updater.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].podAffinityTerm.labelSelector.matchExpressions[0].key | string | `"app.kubernetes.io/component"` |  |
@@ -270,6 +377,7 @@ helm upgrade <release-name> <chart> \
 | updater.annotations | object | `{}` |  |
 | updater.enabled | bool | `true` |  |
 | updater.extraArgs[0] | string | `"--in-place-skip-disruption-budget=true"` |  |
+| updater.extraEnv | list | `[]` |  |
 | updater.image.pullPolicy | string | `"IfNotPresent"` |  |
 | updater.image.repository | string | `"registry.k8s.io/autoscaling/vpa-updater"` |  |
 | updater.image.tag | string | `nil` |  |
@@ -279,19 +387,24 @@ helm upgrade <release-name> <chart> \
 | updater.leaderElection.resourceName | string | `"vpa-updater-lease"` |  |
 | updater.leaderElection.resourceNamespace | string | `""` |  |
 | updater.leaderElection.retryPeriod | string | `"2s"` |  |
+| updater.livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"initialDelaySeconds":5,"periodSeconds":10}` | Liveness probe for the Updater container. Set to `null` to remove it. |
 | updater.logLevel | int | `4` | Log verbosity for the Updater (klog -v). |
 | updater.nodeSelector | object | `{}` |  |
 | updater.podAnnotations | object | `{}` |  |
 | updater.podDisruptionBudget.enabled | bool | `true` |  |
 | updater.podDisruptionBudget.maxUnavailable | int or string | `nil` | Maximum number/percentage of pods that can be unavailable after the eviction. IMPORTANT: You can specify either 'minAvailable' or 'maxUnavailable', but not both. |
 | updater.podDisruptionBudget.minAvailable | int or string | `1` | Minimum number/percentage of pods that must be available after the eviction. IMPORTANT: You can specify either 'minAvailable' or 'maxUnavailable', but not both. |
+| updater.podDisruptionBudget.unhealthyPodEvictionPolicy | string | `"AlwaysAllow"` | Policy used to evict unhealthy pods, either 'IfHealthyBudget' or 'AlwaysAllow'. |
 | updater.podLabels | object | `{}` |  |
 | updater.priorityClassName | string | `nil` |  |
+| updater.readinessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"periodSeconds":10}` | Readiness probe for the Updater container. Set to `null` to remove it. |
 | updater.replicas | int | `2` |  |
 | updater.resources | object | `{}` |  |
 | updater.revisionHistoryLimit | int | `10` |  |
 | updater.serviceAccount.annotations | object | `{}` |  |
 | updater.serviceAccount.create | bool | `true` |  |
 | updater.serviceAccount.labels | object | `{}` |  |
+| updater.startupProbe | object | `{}` | Startup probe for the Updater container. Disabled by default. Liveness and readiness probes do not run until the startup probe succeeds. |
+| updater.strategy | object | `{}` |  |
 | updater.tolerations | list | `[]` |  |
 | updater.topologySpreadConstraints | list | `[]` | Topology spread constraints for scheduling the Updater, used to spread replicas across failure domains such as zones. |

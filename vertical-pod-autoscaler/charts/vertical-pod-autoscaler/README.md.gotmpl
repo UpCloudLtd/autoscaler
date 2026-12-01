@@ -107,6 +107,93 @@ kubectl label crd verticalpodautoscalers.autoscaling.k8s.io app.kubernetes.io/ma
 kubectl annotate crd verticalpodautoscalers.autoscaling.k8s.io meta.helm.sh/release-name=<release-name> meta.helm.sh/release-namespace=<namespace> --overwrite
 ```
 
+## Extra Objects
+
+`extraObjects` deploys additional Kubernetes manifests alongside the release, for example a `PodMonitor`, a `NetworkPolicy` or a `ConfigMap`. This avoids a separate chart or a manual `kubectl apply`, and the chart does not need to know about (or depend on the CRDs of) those resource types.
+
+Each item in the list is either a YAML map or a multi-line string. Both forms are evaluated as templates, so `.Release`, `.Values`, `.Chart` and the named templates of this chart are available. Objects without `metadata.namespace` are created in the release namespace.
+
+Map form:
+
+```yaml
+extraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: "{{"{{"}} .Release.Name {{"}}"}}-example"
+    data:
+      key: value
+```
+
+String form, which you need when using pipelines such as `nindent`. This example scrapes the Recommender's metrics with the Prometheus Operator (requires its CRDs):
+
+```yaml
+extraObjects:
+  - |
+    apiVersion: monitoring.coreos.com/v1
+    kind: PodMonitor
+    metadata:
+      name: {{"{{"}} include "vertical-pod-autoscaler.recommender.fullname" . {{"}}"}}
+      labels:
+        {{"{{"}}- include "vertical-pod-autoscaler.recommender.labels" . | nindent 4 {{"}}"}}
+    spec:
+      selector:
+        matchLabels:
+          {{"{{"}}- include "vertical-pod-autoscaler.recommender.selectorLabels" . | nindent 6 {{"}}"}}
+      podMetricsEndpoints:
+        - port: prometheus
+```
+
+Because items are evaluated as templates, a literal `{{"{{"}} ... {{"}}"}}` in a manifest (for example in a `PrometheusRule` annotation) must be escaped:
+
+```yaml
+summary: "{{"{{"}}`{{"{{"}} $labels.pod {{"}}"}}`{{"}}"}} is restarting"
+```
+
+## Feature Gates
+
+VPA [feature gates](https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/docs/features.md) are set once at the top level and passed to every component as a single `--feature-gates` argument:
+
+```yaml
+featureGates:
+  InPlace: true
+  CPUStartupBoost: true
+```
+
+If a component's `extraArgs` already contains a `--feature-gates` argument, the chart does not add its own for that component, so you can override the gates of a single component:
+
+```yaml
+featureGates:
+  InPlace: true
+recommender:
+  extraArgs:
+    - --feature-gates=InPlace=true,CPUStartupBoost=true
+```
+
+## Probes
+
+Each component (`admissionController`, `recommender`, `updater`) has `livenessProbe`, `readinessProbe` and `startupProbe` values. The liveness and readiness defaults call `/health-check` on the `prometheus` port. You can override single fields, for example:
+
+```yaml
+recommender:
+  livenessProbe:
+    initialDelaySeconds: 30
+```
+
+The startup probe is off by default. Enable it for a component that needs more time to start, for example a Recommender with a large cluster to load:
+
+```yaml
+recommender:
+  startupProbe:
+    httpGet:
+      path: /health-check
+      port: prometheus
+    periodSeconds: 10
+    failureThreshold: 30
+```
+
+Set a probe to `null` to remove it. Helm merges your values into the defaults, so to switch a probe to a different handler (for example `tcpSocket`), also set `httpGet: null`.
+
 ## Migration Guides
 
 ### Migrating from vpa-up.sh script
@@ -128,4 +215,9 @@ helm upgrade <release-name> <chart> \
   --set admissionController.registerWebhook=false \
   --set admissionController.certGen.enabled=true
 ```
+
+## Testing
+
+This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unittest) test suites under `tests/` that validate template rendering logic (e.g. recommender leader-election defaults). See [TESTING.md](./TESTING.md) for setup instructions, how to run the tests, and how to add new ones.
+
 {{ template "chart.valuesSection" . }}
