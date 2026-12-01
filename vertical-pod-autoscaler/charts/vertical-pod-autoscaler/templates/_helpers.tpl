@@ -175,3 +175,49 @@ app.kubernetes.io/component: recommender
 {{- define "vertical-pod-autoscaler.recommender.image" -}}
 {{- printf "%s:%s" .Values.recommender.image.repository (default .Chart.AppVersion .Values.recommender.image.tag) }}
 {{- end }}
+
+
+{{/*
+featureGates
+*/}}
+
+{{/*
+Render the value of the --feature-gates flag from the top-level .Values.featureGates map (keys are sorted).
+Returns an empty string when no gates are set or when the component's extraArgs already carries a
+--feature-gates argument (either "--feature-gates=..." or a bare "--feature-gates" followed by its value),
+so a user-provided flag is never duplicated or overridden.
+Takes a dict with "featureGates" (map) and "extraArgs" (list).
+*/}}
+{{- define "vertical-pod-autoscaler.featureGates" -}}
+{{- $userSet := false -}}
+{{- range .extraArgs -}}
+{{- $arg := toString . -}}
+{{- if or (eq $arg "--feature-gates") (hasPrefix "--feature-gates=" $arg) -}}
+{{- $userSet = true -}}
+{{- end -}}
+{{- end -}}
+{{- if and .featureGates (not $userSet) -}}
+{{- $gates := list -}}
+{{- range $name, $enabled := .featureGates -}}
+{{- $gates = append $gates (printf "%s=%v" $name $enabled) -}}
+{{- end -}}
+{{- join "," $gates -}}
+{{- end -}}
+{{- end -}}
+
+
+{{/*
+extraObjects
+*/}}
+
+{{/*
+Render one extraObjects entry: a string is evaluated as a template as-is, a map is converted to YAML first.
+The context must be the root context ($) so that tpl can resolve .Release, .Values and the named templates.
+*/}}
+{{- define "vertical-pod-autoscaler.tplvalues.render" -}}
+{{- if typeIs "string" .value -}}
+{{- tpl .value .context -}}
+{{- else -}}
+{{- tpl (.value | toYaml) .context -}}
+{{- end -}}
+{{- end }}

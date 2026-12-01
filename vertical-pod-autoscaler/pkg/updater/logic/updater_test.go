@@ -19,6 +19,7 @@ package logic
 import (
 	"context"
 	"errors"
+	"maps"
 	"strconv"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -46,6 +48,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/admission-controller/resource/pod/patch"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/admission-controller/resource/pod/recommendation"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	vpa_scheme "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/scheme"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 	target_mock "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/mock"
@@ -64,6 +67,18 @@ func parseLabelSelector(selector string) labels.Selector {
 	labelSelector, _ := metav1.ParseToLabelSelector(selector)
 	parsedSelector, _ := metav1.LabelSelectorAsSelector(labelSelector)
 	return parsedSelector
+}
+
+// newVPAIndexer returns an indexer, as used by the updater, holding the given VPAs.
+func newVPAIndexer(t testing.TB, vpas ...*vpa_types.VerticalPodAutoscaler) cache.Indexer {
+	t.Helper()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, vpa_api_util.VPAIndexers())
+	for _, vpa := range vpas {
+		if err := indexer.Add(vpa); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return indexer
 }
 
 func TestRunOnce_Mode(t *testing.T) {
@@ -344,7 +359,6 @@ func testRunOnceBase(
 		Eviction: eviction,
 		InPlace:  inplace,
 	}
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
 
 	podLister := &test.PodListerMock{}
 	podLister.On("List").Return(pods, nil)
@@ -360,12 +374,11 @@ func testRunOnceBase(
 			CPU: cpuStartupBoost,
 		}
 	}
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil).Once()
 
 	mockSelectorFetcher := target_mock.NewMockVpaTargetSelectorFetcher(ctrl)
 
 	updater := &updater{
-		vpaLister:                    vpaLister,
+		vpaIndexer:                   newVPAIndexer(t, vpaObj),
 		podLister:                    podLister,
 		restrictionFactory:           factory,
 		evictionRateLimiter:          rate.NewLimiter(rate.Inf, 0),
@@ -485,9 +498,6 @@ func TestRunOnce_MultipleVPAs(t *testing.T) {
 	calculators := []patch.Calculator{inplace.NewResourceInPlaceUpdatesCalculator(recommendationProvider)}
 	restrictionFactory := restriction.NewPodsRestrictionFactory(kubeClient, informerFactory, 0, 0, calculators, false)
 
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaInPlace, vpaOff1, vpaOff2, vpaOff3}, nil).Once()
-
 	podLister := &test.PodListerMock{}
 	podLister.On("List").Return([]*corev1.Pod{pod}, nil)
 
@@ -495,7 +505,7 @@ func TestRunOnce_MultipleVPAs(t *testing.T) {
 	mockSelectorFetcher.EXPECT().Fetch(gomock.Eq(vpaInPlace)).Return(selector, nil)
 
 	u := &updater{
-		vpaLister:                    vpaLister,
+		vpaIndexer:                   newVPAIndexer(t, vpaInPlace, vpaOff1, vpaOff2, vpaOff3),
 		podLister:                    podLister,
 		restrictionFactory:           restrictionFactory,
 		evictionRateLimiter:          rate.NewLimiter(rate.Inf, 0),
@@ -532,12 +542,10 @@ func TestRunOnceNotingToProcess(t *testing.T) {
 		Eviction: eviction,
 		InPlace:  inplace,
 	}
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
 	podLister := &test.PodListerMock{}
-	vpaLister.On("List").Return(nil, nil).Once()
 
 	updater := &updater{
-		vpaLister:                    vpaLister,
+		vpaIndexer:                   newVPAIndexer(t),
 		podLister:                    podLister,
 		restrictionFactory:           factory,
 		evictionRateLimiter:          rate.NewLimiter(rate.Inf, 0),
@@ -625,7 +633,6 @@ func TestRunOnceIgnoreNamespaceMatchingPods(t *testing.T) {
 		Eviction: eviction,
 		InPlace:  inplace,
 	}
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
 
 	podLister := &test.PodListerMock{}
 	podLister.On("List").Return(pods, nil)
@@ -644,13 +651,11 @@ func TestRunOnceIgnoreNamespaceMatchingPods(t *testing.T) {
 		WithTargetRef(targetRef).
 		Get()
 
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil).Once()
-
 	mockSelectorFetcher := target_mock.NewMockVpaTargetSelectorFetcher(ctrl)
 	mockSelectorFetcher.EXPECT().Fetch(gomock.Eq(vpaObj)).Return(selector, nil)
 
 	updater := &updater{
-		vpaLister:                    vpaLister,
+		vpaIndexer:                   newVPAIndexer(t, vpaObj),
 		podLister:                    podLister,
 		restrictionFactory:           factory,
 		evictionRateLimiter:          rate.NewLimiter(rate.Inf, 0),
@@ -671,15 +676,12 @@ func TestRunOnceIgnoreNamespaceMatchingPods(t *testing.T) {
 
 func TestRunOnceIgnoreNamespaceMatching(t *testing.T) {
 	eviction := &test.PodsEvictionRestrictionMock{}
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
 	vpaObj := test.VerticalPodAutoscaler().
 		WithNamespace("default").
 		WithContainer("container").Get()
 
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil).Once()
-
 	updater := &updater{
-		vpaLister:         vpaLister,
+		vpaIndexer:        newVPAIndexer(t, vpaObj),
 		ignoredNamespaces: []string{"default"},
 	}
 
@@ -689,56 +691,86 @@ func TestRunOnceIgnoreNamespaceMatching(t *testing.T) {
 }
 
 func TestNewEventRecorder(t *testing.T) {
-	fakeClient := fake.NewClientset()
-	er := newEventRecorder(fakeClient)
-
-	maxRetries := 5
-	retryDelay := 100 * time.Millisecond
-	contextTimeout := 5 * time.Second
-
 	testCases := []struct {
+		name    string
 		reason  string
 		object  runtime.Object
 		message string
+		kind    string
+		version string
 	}{
 		{
-			reason:  "EvictedPod",
-			object:  &corev1.Pod{},
+			name:    "pod",
+			reason:  "EvictedByVPA",
+			object:  &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}},
 			message: "Evicted pod",
+			kind:    "Pod",
+			version: "v1",
 		},
 		{
+			name:    "vpa",
 			reason:  "EvictedPod",
-			object:  &vpa_types.VerticalPodAutoscaler{},
+			object:  &vpa_types.VerticalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "test-vpa", Namespace: "default"}},
 			message: "Evicted pod",
+			kind:    "VerticalPodAutoscaler",
+			version: "autoscaling.k8s.io/v1",
 		},
 	}
 	for _, tc := range testCases {
-		t.Run(tc.reason, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewClientset()
+			er := newEventRecorder(fakeClient)
 			er.Event(tc.object, corev1.EventTypeNormal, tc.reason, tc.message)
 
 			var events *corev1.EventList
-			var err error
-			// Add delay for fake client to catch up due to be being asynchronous
-			for range maxRetries {
-				ctx, cancel := context.WithTimeout(context.Background(), contextTimeout)
-				defer cancel()
-				events, err = fakeClient.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
-				if err == nil && len(events.Items) > 0 {
-					break
-				}
-				time.Sleep(retryDelay)
-			}
-
-			assert.NoError(t, err, "should be able to list events")
-			assert.Equal(t, 1, len(events.Items), "should have exactly 1 event")
+			require.Eventually(t, func() bool {
+				var err error
+				events, err = fakeClient.CoreV1().Events("default").List(context.Background(), metav1.ListOptions{})
+				return err == nil && len(events.Items) == 1
+			}, 5*time.Second, 100*time.Millisecond)
 
 			event := events.Items[0]
 			assert.Equal(t, tc.reason, event.Reason)
 			assert.Equal(t, tc.message, event.Message)
 			assert.Equal(t, corev1.EventTypeNormal, event.Type)
 			assert.Equal(t, "vpa-updater", event.Source.Component)
+			assert.Equal(t, tc.kind, event.InvolvedObject.Kind)
+			assert.Equal(t, tc.version, event.InvolvedObject.APIVersion)
+			assert.Equal(t, tc.object.(metav1.Object).GetName(), event.InvolvedObject.Name)
+			assert.Equal(t, "default", event.InvolvedObject.Namespace)
 		})
 	}
+}
+
+func TestNewEventRecorderDoesNotModifyClientScheme(t *testing.T) {
+	knownTypes := maps.Clone(vpa_scheme.Scheme.AllKnownTypes())
+	gvk := vpa_types.SchemeGroupVersion.WithKind("VerticalPodAutoscaler")
+	_, err := vpa_scheme.Scheme.New(gvk)
+	require.NoError(t, err)
+
+	started := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+				if _, err := vpa_scheme.Scheme.New(gvk); err != nil {
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	<-started
+	newEventRecorder(fake.NewClientset())
+	close(stop)
+	require.NoError(t, <-done)
+	assert.Equal(t, knownTypes, vpa_scheme.Scheme.AllKnownTypes(), "recorder must not modify the VPA client scheme")
 }
 
 func TestLogDeprecationWarnings(t *testing.T) {
@@ -880,12 +912,11 @@ func TestRunOnce_AutoUnboostThenEvict(t *testing.T) {
 	eviction := &test.PodsEvictionRestrictionMock{}
 	inplace := &test.PodsInPlaceRestrictionMock{}
 	factory := &restriction.FakePodsRestrictionFactory{Eviction: eviction, InPlace: inplace}
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
 	podLister := &test.PodListerMock{}
 	mockSelectorFetcher := target_mock.NewMockVpaTargetSelectorFetcher(ctrl)
 
 	updater := &updater{
-		vpaLister:                    vpaLister,
+		vpaIndexer:                   newVPAIndexer(t, vpaObj),
 		podLister:                    podLister,
 		restrictionFactory:           factory,
 		evictionRateLimiter:          rate.NewLimiter(rate.Inf, 0),
@@ -909,7 +940,6 @@ func TestRunOnce_AutoUnboostThenEvict(t *testing.T) {
 			},
 		}
 	}
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil).Once()
 	podLister.On("List").Return(pods, nil).Once()
 	mockSelectorFetcher.EXPECT().Fetch(gomock.Eq(vpaObj)).Return(selector, nil)
 
@@ -923,7 +953,6 @@ func TestRunOnce_AutoUnboostThenEvict(t *testing.T) {
 		eviction.On("CanEvict", pods[i]).Return(true)
 		eviction.On("Evict", pods[i], nil).Return(nil)
 	}
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil).Once()
 	podLister.On("List").Return(pods, nil).Once()
 	mockSelectorFetcher.EXPECT().Fetch(gomock.Eq(vpaObj)).Return(selector, nil)
 
@@ -972,12 +1001,11 @@ func TestRunOnce_AutoUnboostThenInPlace(t *testing.T) {
 	eviction := &test.PodsEvictionRestrictionMock{}
 	inplace := &test.PodsInPlaceRestrictionMock{}
 	factory := &restriction.FakePodsRestrictionFactory{Eviction: eviction, InPlace: inplace}
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
 	podLister := &test.PodListerMock{}
 	mockSelectorFetcher := target_mock.NewMockVpaTargetSelectorFetcher(ctrl)
 
 	updater := &updater{
-		vpaLister:                    vpaLister,
+		vpaIndexer:                   newVPAIndexer(t, vpaObj),
 		podLister:                    podLister,
 		restrictionFactory:           factory,
 		evictionRateLimiter:          rate.NewLimiter(rate.Inf, 0),
@@ -1001,7 +1029,6 @@ func TestRunOnce_AutoUnboostThenInPlace(t *testing.T) {
 			},
 		}
 	}
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil).Once()
 	podLister.On("List").Return(pods, nil).Once()
 	mockSelectorFetcher.EXPECT().Fetch(gomock.Eq(vpaObj)).Return(selector, nil)
 
@@ -1015,7 +1042,6 @@ func TestRunOnce_AutoUnboostThenInPlace(t *testing.T) {
 		inplace.On("CanInPlaceUpdate", pods[i]).Return(utils.InPlaceApproved)
 		inplace.On("InPlaceUpdate", pods[i], nil).Return(nil)
 	}
-	vpaLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil).Once()
 	podLister.On("List").Return(pods, nil).Once()
 	mockSelectorFetcher.EXPECT().Fetch(gomock.Eq(vpaObj)).Return(selector, nil)
 
@@ -1135,15 +1161,8 @@ func TestProcessNextBoostItem_RetryExhaustion_ThenResync(t *testing.T) {
 	podLister := &test.PodListerMock{}
 	podLister.On("Pods", "default").Return(podNSLister)
 
-	emptyVPANSLister := &test.VerticalPodAutoscalerListerMock{}
-	emptyVPANSLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{}, nil)
-
-	fullVPANSLister := &test.VerticalPodAutoscalerListerMock{}
-	fullVPANSLister.On("List").Return([]*vpa_types.VerticalPodAutoscaler{vpaObj}, nil)
-
-	vpaLister := &test.VerticalPodAutoscalerListerMock{}
-	vpaLister.On("VerticalPodAutoscalers", "default").Return(emptyVPANSLister).Times(7)
-	vpaLister.On("VerticalPodAutoscalers", "default").Return(fullVPANSLister).Once()
+	// The VPA is added to the indexer only once retries are exhausted.
+	vpaIndexer := newVPAIndexer(t)
 
 	mockSelectorFetcher := target_mock.NewMockVpaTargetSelectorFetcher(ctrl)
 	mockSelectorFetcher.EXPECT().Fetch(gomock.Eq(vpaObj)).Return(selector, nil)
@@ -1155,7 +1174,7 @@ func TestProcessNextBoostItem_RetryExhaustion_ThenResync(t *testing.T) {
 	defer queue.ShutDown()
 
 	u := &updater{
-		vpaLister:            vpaLister,
+		vpaIndexer:           vpaIndexer,
 		podLister:            podLister,
 		restrictionFactory:   factory,
 		inPlaceRateLimiter:   rate.NewLimiter(rate.Inf, 0),
@@ -1180,6 +1199,7 @@ func TestProcessNextBoostItem_RetryExhaustion_ThenResync(t *testing.T) {
 	assert.Equal(t, 1, queue.Len(), "queue should have 1 item after resync")
 
 	// Phase 3: VPA is now resolvable. Boost expired, unboost succeeds.
+	assert.NoError(t, vpaIndexer.Add(vpaObj))
 	inplace.On("CanUnboost", pod, vpaObj).Return(true)
 	inplace.On("InPlaceUpdate", pod, nil).Return(nil)
 
