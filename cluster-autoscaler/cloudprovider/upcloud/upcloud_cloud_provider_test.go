@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider/upcloud/mocks"
 	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider/upcloud/pkg/github.com/upcloudltd/upcloud-go-api/v8/upcloud"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -152,7 +153,7 @@ func TestUpCloudCloudProvider_GPULabel(t *testing.T) {
 	t.Parallel()
 
 	p := upCloudCloudProvider{}
-	require.Empty(t, p.GPULabel(t.Context()))
+	require.Equal(t, GPULabel, p.GPULabel(t.Context()))
 }
 
 func TestUpCloudCloudProvider_GetAvailableGPUTypes(t *testing.T) {
@@ -178,6 +179,18 @@ func TestUpCloudCloudProvider_GetNodeGpuConfig(t *testing.T) {
 			ProviderID: fmt.Sprintf("upcloud:////%s", uuid.NewString()),
 		},
 	}))
+
+	got := p.GetNodeGpuConfig(t.Context(), &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels: map[string]string{GPULabel: "true"},
+		},
+		Spec: v1.NodeSpec{
+			ProviderID: fmt.Sprintf("upcloud:////%s", uuid.NewString()),
+		},
+	})
+	require.Equal(t, GPULabel, got.Label)
+	require.Equal(t, "true", got.Type)
+	require.Equal(t, v1.ResourceName("nvidia.com/gpu"), got.ExtendedResourceName)
 }
 
 func TestUpCloudCloudProvider_ErrNotImplemented(t *testing.T) {

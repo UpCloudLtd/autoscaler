@@ -55,6 +55,9 @@ const (
 
 	// ProviderName is the cloud provider name for this provider.
 	ProviderName = "upcloud"
+
+	// GPULabel is the label added to UpCloud Managed Kubernetes nodes with GPU resources.
+	GPULabel = "uks.upcloud.com/gpu-node"
 )
 
 type upCloudConfig struct {
@@ -130,7 +133,7 @@ func (u *upCloudCloudProvider) GetAvailableGPUTypes(ctx context.Context) map[str
 // GPULabel returns the label added to nodes with GPU resource.
 func (u *upCloudCloudProvider) GPULabel(ctx context.Context) string {
 	klog.V(logDebug).Info("UpCloud CloudProvider.GPULabel called")
-	return ""
+	return GPULabel
 }
 
 // GetNodeGpuConfig returns the label, type and resource name for the GPU added to node. If node doesn't have
