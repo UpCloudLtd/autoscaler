@@ -1,0 +1,55 @@
+name: Publish UpCloud Provider (CA v1.37)
+
+on:
+  push:
+    branches:
+      - "feat/cluster-autoscaler-cloudprovider-upcloud-1.37"
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/upcloudltd/autoscaler
+  GOARCH: amd64
+
+jobs:
+  build-and-push-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GH_USER }}
+          password: ${{ secrets.GH_PAT }}
+
+      - name: Get CA version
+        id: ca
+        working-directory: cluster-autoscaler/
+        run: |
+          version=$(./cloudprovider/upcloud/hack/version.sh)
+          test -n "$version" || { echo "could not determine CA version"; exit 1; }
+          echo "ca_version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          file: cluster-autoscaler/Dockerfile
+          context: cluster-autoscaler/
+          build-args: |
+            GOARCH=${{ env.GOARCH }}
+            BUILD_TAGS=upcloud
+            LDFLAGS=-w -s
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:v${{ steps.ca.outputs.ca_version }}
+            ${{ env.IMAGE }}:v${{ steps.ca.outputs.ca_version }}-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          platforms: linux/amd64
